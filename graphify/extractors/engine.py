@@ -2264,6 +2264,22 @@ def _extract_generic(
     java_field_types: dict[str, dict[str, str]] = {}
     java_method_scopes: dict[int, tuple[object, str]] = {}
 
+    # Scala only: `_make_id(stem, namespace, name)` has no notion of node
+    # *kind*, so two independently real, differently-typed definitions that
+    # legitimately share a name in the same file/namespace (`trait Foo` +
+    # `object Foo`, or a `case class Point` + its companion `object Point` —
+    # Scala's standard factory/typeclass-instance idiom) compute the exact
+    # same class_nid. Without this guard the second one silently collides
+    # onto the first's already-registered node (`add_node`'s `seen_ids` check
+    # is a no-op on the second insert, never a merge) while both still thread
+    # that shared id down as parent_class_nid for their own members — so the
+    # graph ends up with one node carrying the union of two distinct
+    # definitions' methods/fields, with nothing left to tell them apart.
+    # Maps the *unsuffixed* class_nid to the node.type that first claimed it;
+    # a later definition of a different type gets its own id instead of
+    # reusing the claimed one (see the class-node branch below).
+    scala_class_kind_by_nid: dict[str, str] = {}
+
     csharp_interface_names: set[str] = set()
     if config.ts_module == "tree_sitter_c_sharp":
         csharp_interface_names = _csharp_pre_scan_interfaces(root, source)
@@ -2393,6 +2409,15 @@ def _extract_generic(
                 return
             class_name = _read_text(name_node, source)
             class_nid = _make_id(stem, ".".join(namespace_stack), class_name)
+            if config.ts_module == "tree_sitter_scala":
+                prior_kind = scala_class_kind_by_nid.get(class_nid)
+                if prior_kind is None:
+                    scala_class_kind_by_nid[class_nid] = t
+                elif prior_kind != t:
+                    # A same-named sibling of a different kind already claimed
+                    # this id (trait/object/class companion pair) — give this
+                    # one its own id instead of merging onto that node.
+                    class_nid = _make_id(class_nid, t)
             line = node.start_point[0] + 1
             metadata = None
             if config.ts_module == "tree_sitter_c_sharp" and parent_class_nid:
